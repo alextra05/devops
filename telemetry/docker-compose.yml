@@ -1,0 +1,174 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# UAX-Eats — Telemetry Pipeline Benchmark Stack
+# Rol B: Telemetry Pipeline Engineer
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Arrancar todo el ecosistema:
+#   cd telemetry
+#   docker-compose up --build -d
+#
+# URLs de acceso:
+#   Payment Service → http://localhost:8080
+#   Kibana          → http://localhost:5601
+#   Grafana         → http://localhost:3000  (admin / admin)
+#   Elasticsearch   → http://localhost:9200
+#   InfluxDB UI     → http://localhost:8086  (admin / adminpass)
+#   Fluent Bit Mon  → http://localhost:2020/api/v1/metrics
+# ══════════════════════════════════════════════════════════════════════════════
+
+services:
+
+  # ── 1. MICROSERVICIO DE PAGOS ────────────────────────────────────────────────
+  payment-service:
+    build:
+      context: ./payment-service
+      dockerfile: Dockerfile
+    container_name: uax-payment-service
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      LOG_FILE: /app/logs/payment-service.log
+    volumes:
+      # Volumen compartido con Fluent Bit para leer los logs
+      - payment-logs:/app/logs
+    networks:
+      - telemetry-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── 2. FLUENT BIT ────────────────────────────────────────────────────────────
+  fluent-bit:
+    image: fluent/fluent-bit:3.2
+    container_name: uax-fluent-bit
+    restart: unless-stopped
+    ports:
+      - "2020:2020"    # HTTP monitor endpoint
+    volumes:
+      - ./fluent-bit/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - ./fluent-bit/parsers.conf:/fluent-bit/etc/parsers.conf:ro
+      # Accede al mismo volumen de logs que el payment-service
+      - payment-logs:/app/logs:ro
+    networks:
+      - telemetry-net
+    depends_on:
+      payment-service:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      influxdb:
+        condition: service_healthy
+    command: /fluent-bit/bin/fluent-bit -c /fluent-bit/etc/fluent-bit.conf
+
+  # ── 3. ELASTICSEARCH ─────────────────────────────────────────────────────────
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.13.0
+    container_name: uax-elasticsearch
+    restart: unless-stopped
+    ports:
+      - "9200:9200"
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false       # Sin TLS en benchmark
+      - xpack.security.http.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - ELASTIC_PASSWORD=changeme
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    networks:
+      - telemetry-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\\|yellow\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # ── 4. KIBANA ────────────────────────────────────────────────────────────────
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.13.0
+    container_name: uax-kibana
+    restart: unless-stopped
+    ports:
+      - "5601:5601"
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+    networks:
+      - telemetry-net
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:5601/api/status | grep -q 'available'"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+
+  # ── 5. INFLUXDB ──────────────────────────────────────────────────────────────
+  influxdb:
+    image: influxdb:2.7
+    container_name: uax-influxdb
+    restart: unless-stopped
+    ports:
+      - "8086:8086"
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE:    setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: adminpass
+      DOCKER_INFLUXDB_INIT_ORG:     uax
+      DOCKER_INFLUXDB_INIT_BUCKET:  uax_metrics
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: mytoken123
+    volumes:
+      - influxdb-data:/var/lib/influxdb2
+    networks:
+      - telemetry-net
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── 6. GRAFANA ───────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: uax-grafana
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER:     admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP:     "false"
+      # Provisioning de datasource InfluxDB automático
+      GF_PATHS_PROVISIONING:      /etc/grafana/provisioning
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    networks:
+      - telemetry-net
+    depends_on:
+      influxdb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:3000/api/health | grep -q 'ok'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+# ── Volúmenes ─────────────────────────────────────────────────────────────────
+volumes:
+  payment-logs:   # Compartido entre payment-service y fluent-bit
+    driver: local
+  es-data:
+    driver: local
+  influxdb-data:
+    driver: local
+  grafana-data:
+    driver: local
+
+# ── Red ───────────────────────────────────────────────────────────────────────
+networks:
+  telemetry-net:
+    driver: bridge

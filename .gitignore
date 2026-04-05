@@ -1,0 +1,31 @@
+# v0 runtime files
+__v0_runtime_loader.js
+__v0_devtools.tsx
+__v0_jsx-dev-runtime.ts
+
+# Node.js
+node_modules/
+.next/
+dist/
+build/
+npm-debug.log*
+
+# Python
+venv/
+env/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs
+# Se ha permitido la subida de logs por petición del usuario
+
+# Entornos y Secretos
+.env
+.env.local
+.env.*.local
+
+# Sistemas Operativos
+.DS_Store
+Thumbs.db
